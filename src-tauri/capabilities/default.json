@@ -10,17 +10,16 @@
     "core:window:default",
     "core:window:allow-close",
     "core:window:allow-minimize",
-    "core:window:allow-maximize",
     "core:window:allow-toggle-maximize",
-    "core:window:allow-unmaximize",
-    "core:window:allow-set-fullscreen",
     "dialog:default",
     "fs:default",
-    "fs:allow-download-write-recursive",
-    "fs:allow-document-write-recursive",
-    "fs:allow-desktop-write-recursive",
-    "fs:allow-appconfig-read-recursive",
-    "fs:allow-appconfig-write-recursive",
+    "fs:allow-write-text-file",
+    {
+      "identifier": "fs:scope",
+      "allow": [
+        "$APPCONFIG/themes.json"
+      ]
+    },
     "store:default"
   ]
 }
