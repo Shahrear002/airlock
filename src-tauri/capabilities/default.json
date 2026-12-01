@@ -12,12 +12,29 @@
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",
     "dialog:default",
-    "fs:default",
-    "fs:allow-write-text-file",
     {
-      "identifier": "fs:scope",
+      "identifier": "fs:allow-exists",
       "allow": [
-        "$APPCONFIG/themes.json"
+        { "path": "$APPCONFIG" },
+        { "path": "$APPCONFIG/themes.json" }
+      ]
+    },
+    {
+      "identifier": "fs:allow-mkdir",
+      "allow": [
+        { "path": "$APPCONFIG" }
+      ]
+    },
+    {
+      "identifier": "fs:allow-read-text-file",
+      "allow": [
+        { "path": "$APPCONFIG/themes.json" }
+      ]
+    },
+    {
+      "identifier": "fs:allow-write-text-file",
+      "allow": [
+        { "path": "$APPCONFIG/themes.json" }
       ]
     },
     "store:default"

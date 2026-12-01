@@ -81,7 +81,7 @@ Airlock enforces strict isolation, non-overwriting guarantees, and defensive exe
 
 ## Webview Hardening
 
-Airlock hardens the frontend webview by combining a strict Content-Security-Policy (CSP) with minimal, least-privilege Tauri capabilities:
+Airlock hardens the frontend webview by combining a Content-Security-Policy (CSP) with capability scoping and plugin pruning:
 
 1. **Strict Content-Security-Policy (CSP):**
    - **Production Policy:**
@@ -92,12 +92,12 @@ Airlock hardens the frontend webview by combining a strict Content-Security-Poli
    - **Style Bindings:** `'unsafe-inline'` is permitted for `style-src` to support dynamic Tailwind utility classes, reactive split-pane layout widths, and runtime terminal color themes.
    - **Development Policy (`devCsp`):** Allows local Vite development server connection (`ws://localhost:*` and `http://localhost:*` in `connect-src` only during development).
 
-2. **Least-Privilege Capability Scoping:**
+2. **Capability Scoping & Plugin Pruning:**
    - **Removal of Unused Plugins:** `tauri-plugin-sql` was completely removed from the project dependencies and application registration.
-   - **Removal of Broad Filesystem Scopes:** Recursive write permissions to user personal directories (`fs:allow-download-write-recursive`, `fs:allow-document-write-recursive`, `fs:allow-desktop-write-recursive`) and broad `$APPCONFIG` permissions were removed. Direct un-scoped filesystem writes targeting the Desktop, Documents, or Downloads are denied by the Tauri IPC layer.
-   - **Scoped AppConfig Storage:** Filesystem access to `$APPCONFIG` is restricted to `$APPCONFIG/themes.json` for custom user theme persistence.
-   - **User-Mediated Backup Export/Import:** Backup exports and theme imports utilize the native file dialog (`dialog:default`), which securely extends the file access scope only to the single file path explicitly chosen by the user in the native dialog.
-   - **Store & Window Capabilities:** `store:default` is retained for persistent preferences (`airlock.json`, `settings.json`); the store plugin operates on its internal storage and cannot be scoped per-file in Tauri 2. Window management permissions are narrowed strictly to active controls (`allow-close`, `allow-minimize`, `allow-toggle-maximize`).
+   - **Removal of Broad Filesystem Scopes:** `fs:default`, the global `fs:scope` entry, recursive write permissions to user personal directories (`fs:allow-download-write-recursive`, `fs:allow-document-write-recursive`, `fs:allow-desktop-write-recursive`), and broad `$APPCONFIG` permissions were removed. No global `fs` scope remains. Direct filesystem writes targeting `<app data dir>/known_hosts` or user directories such as Desktop, Documents, or Downloads are denied by the Tauri IPC layer.
+   - **Command-Scoped AppConfig Theme Storage:** Filesystem permissions are granted only per command for the exact calls the frontend uses: `fs:allow-exists` (scoped to `$APPCONFIG` and `$APPCONFIG/themes.json`), `fs:allow-mkdir` (scoped to `$APPCONFIG`), and `fs:allow-read-text-file` / `fs:allow-write-text-file` (scoped to `$APPCONFIG/themes.json`).
+   - **User-Mediated Backup Export/Import:** Backup exports and theme imports utilize the native file dialog (`dialog:default`), which extends the runtime fs scope only to the single file path explicitly chosen by the user in the native dialog.
+   - **Store & Window Capabilities:** `store:default` is retained for persistent application data and preferences (`store.bin`), which cannot be scoped per-file in Tauri 2; `store:default` lets the webview read and write `store.bin` (which currently holds the master encryption key and encrypted credentials), to be fixed by the planned OS keyring migration. Window management permissions are narrowed strictly to active controls (`allow-close`, `allow-minimize`, `allow-toggle-maximize`).
    - **No Shell or Opener Permissions:** Airlock grants zero `shell:` or `opener:` permissions, preventing the webview from invoking arbitrary shell commands or launching arbitrary URLs.
 
 ## Recommendations
