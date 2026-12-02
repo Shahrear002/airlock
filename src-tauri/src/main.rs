@@ -5,6 +5,7 @@ pub mod host_key;
 pub mod known_hosts;
 mod sftp;
 mod ssh_session;
+pub mod vault;
 mod vpn;
 
 use sftp::{
