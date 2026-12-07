@@ -8,8 +8,13 @@ use aes_gcm::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rand::{rngs::OsRng, RngCore};
+use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::fs::OpenOptions;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 pub const VAULT_KEYRING_SERVICE: &str = "com.airlock.app";
@@ -21,6 +26,9 @@ const AAD_PREFIX: &str = "airlock-vault-v2|";
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
 const GCM_TAG_LEN: usize = 16;
+const STORE_BACKUP_PREFIX: &str = "store.bin.pre-vault-";
+const STORE_BACKUP_SUFFIX: &str = ".bak";
+const STORE_BACKUP_RETENTION_SECS: u64 = 7 * 24 * 3600;
 
 static KEYRING_INIT_LOCK: Mutex<()> = Mutex::new(());
 
@@ -29,8 +37,10 @@ pub enum VaultError {
     KeyringUnavailable(String),
     InvalidKey(String),
     InvalidBlob(String),
+    InvalidInput(String),
     EncryptionFailed(String),
     DecryptionFailed(String),
+    BackupError(String),
 }
 
 impl fmt::Display for VaultError {
@@ -39,8 +49,10 @@ impl fmt::Display for VaultError {
             VaultError::KeyringUnavailable(msg) => write!(f, "Keyring unavailable: {}", msg),
             VaultError::InvalidKey(msg) => write!(f, "Invalid key: {}", msg),
             VaultError::InvalidBlob(msg) => write!(f, "Invalid ciphertext blob: {}", msg),
+            VaultError::InvalidInput(msg) => write!(f, "Invalid input: {}", msg),
             VaultError::EncryptionFailed(msg) => write!(f, "Encryption failed: {}", msg),
             VaultError::DecryptionFailed(msg) => write!(f, "Decryption failed: {}", msg),
+            VaultError::BackupError(msg) => write!(f, "Backup error: {}", msg),
         }
     }
 }
@@ -352,6 +364,348 @@ pub fn decrypt_legacy_v1(
     Ok(Zeroizing::new(plaintext))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VaultStatus {
+    pub available: bool,
+    pub message: String,
+}
+
+/// Checks whether the given [`KeyProvider`] can yield a master key without
+/// exposing any key material in the returned status.
+pub fn check_vault_status(provider: &dyn KeyProvider) -> VaultStatus {
+    match provider.key() {
+        Ok(_key) => VaultStatus {
+            available: true,
+            message: "OS keyring vault is available.".to_string(),
+        },
+        Err(VaultError::KeyringUnavailable(msg)) => VaultStatus {
+            available: false,
+            message: msg,
+        },
+        Err(e) => VaultStatus {
+            available: false,
+            message: e.to_string(),
+        },
+    }
+}
+
+/// Mock key provider that always returns `VaultError::KeyringUnavailable` for tests.
+#[derive(Debug, Clone)]
+pub struct FailingKeyProvider {
+    message: String,
+}
+
+impl FailingKeyProvider {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl KeyProvider for FailingKeyProvider {
+    fn key(&self) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+        Err(VaultError::KeyringUnavailable(self.message.clone()))
+    }
+}
+
+/// Resolves an SSH password from either an explicit plaintext `password` or an
+/// encrypted v2 `blob` + `context`. Rejects passing both or neither, decrypts v2
+/// blobs purely in Rust, and returns the secret wrapped in [`Zeroizing`].
+pub fn resolve_password(
+    plaintext: Option<String>,
+    blob: Option<&str>,
+    context: Option<&str>,
+    key: &[u8; 32],
+) -> Result<Zeroizing<String>, VaultError> {
+    let plaintext = plaintext.map(Zeroizing::new);
+    match (plaintext, blob) {
+        (Some(_pwd), Some(_)) => Err(VaultError::InvalidInput(
+            "Cannot provide both plaintext password and encrypted password blob".to_string(),
+        )),
+        (None, None) => Err(VaultError::InvalidInput(
+            "Neither plaintext password nor encrypted password blob was provided".to_string(),
+        )),
+        (Some(pwd), None) => Ok(pwd),
+        (None, Some(cipher_blob)) => {
+            let ctx = context.ok_or_else(|| {
+                VaultError::InvalidInput(
+                    "Encrypted password blob requires password_context".to_string(),
+                )
+            })?;
+            let decrypted_bytes = decrypt(key, ctx, cipher_blob)?;
+            let utf8 = std::str::from_utf8(&decrypted_bytes).map_err(|_| {
+                VaultError::DecryptionFailed("Decrypted password is not valid UTF-8".to_string())
+            })?;
+            Ok(Zeroizing::new(utf8.to_owned()))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LegacyMigrationItem {
+    pub context: String,
+    pub blob: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MigratedItem {
+    pub context: String,
+    pub blob_v2: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MigrationFailure {
+    pub context: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MigrationReport {
+    pub migrated: Vec<MigratedItem>,
+    pub skipped_empty: Vec<String>,
+    pub failed: Vec<MigrationFailure>,
+}
+
+/// Re-encrypts legacy v1 blobs under the v2 vault key from `provider`.
+///
+/// Empty blobs (`""`) are recorded under `skipped_empty`. Any non-empty blob that
+/// fails legacy decryption is recorded in `failed` and is never treated as empty.
+/// Deletes nothing from disk or store, zeroizes all key/plaintext buffers, and
+/// never includes plaintext or key material in error reasons.
+pub fn migrate_legacy_items(
+    provider: &dyn KeyProvider,
+    legacy_key_b64: &str,
+    items: Vec<LegacyMigrationItem>,
+) -> Result<MigrationReport, VaultError> {
+    let v2_key = provider.key()?;
+    let legacy_key_b64_z = Zeroizing::new(legacy_key_b64.trim().to_string());
+    let legacy_key_bytes =
+        Zeroizing::new(STANDARD.decode(legacy_key_b64_z.as_str()).map_err(|_| {
+            VaultError::InvalidKey("Malformed base64 encoding for legacy master key".to_string())
+        })?);
+    if legacy_key_bytes.len() != KEY_LEN {
+        return Err(VaultError::InvalidKey(format!(
+            "Legacy key must be {} bytes, got {}",
+            KEY_LEN,
+            legacy_key_bytes.len()
+        )));
+    }
+
+    let mut report = MigrationReport::default();
+
+    for item in items {
+        if item.blob.is_empty() {
+            report.skipped_empty.push(item.context);
+            continue;
+        }
+
+        match decrypt_legacy_v1(&legacy_key_bytes, &item.blob) {
+            Ok(plaintext) => match encrypt(&v2_key, &item.context, &plaintext) {
+                Ok(blob_v2) => report.migrated.push(MigratedItem {
+                    context: item.context,
+                    blob_v2,
+                }),
+                Err(e) => report.failed.push(MigrationFailure {
+                    context: item.context,
+                    reason: e.to_string(),
+                }),
+            },
+            Err(e) => report.failed.push(MigrationFailure {
+                context: item.context,
+                reason: e.to_string(),
+            }),
+        }
+    }
+
+    Ok(report)
+}
+
+/// Validates that a store backup ID matches `store.bin.pre-vault-<unix timestamp>.bak`
+/// strictly, containing no path separators, traversal segments, or control characters.
+pub fn validate_store_backup_id(id: &str) -> Result<&str, VaultError> {
+    let inner = id
+        .strip_prefix(STORE_BACKUP_PREFIX)
+        .and_then(|rest| rest.strip_suffix(STORE_BACKUP_SUFFIX))
+        .ok_or_else(|| {
+            VaultError::InvalidInput("Backup ID does not match required pattern".to_string())
+        })?;
+    if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(VaultError::InvalidInput(
+            "Backup ID timestamp segment must be non-empty ASCII digits".to_string(),
+        ));
+    }
+    Ok(id)
+}
+
+/// Copies `store.bin` inside `app_data_dir` to `store.bin.pre-vault-<unix timestamp>.bak`
+/// in the same folder (with `0600` permissions on Unix) and returns the backup ID.
+pub fn backup_store_file_in(app_data_dir: &Path) -> Result<String, VaultError> {
+    let store_path = app_data_dir.join("store.bin");
+    let meta = std::fs::symlink_metadata(&store_path).map_err(|e| {
+        VaultError::BackupError(format!("Cannot inspect store.bin for backup: {}", e))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(VaultError::BackupError(
+            "store.bin is not a regular file".to_string(),
+        ));
+    }
+
+    let mut ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    let mut backup_id = String::new();
+    let mut dst_path = PathBuf::new();
+    let mut dst_file: Option<std::fs::File> = None;
+
+    for _ in 0..100 {
+        let candidate_id = format!("{}{}{}", STORE_BACKUP_PREFIX, ts, STORE_BACKUP_SUFFIX);
+        let candidate_path = app_data_dir.join(&candidate_id);
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        match opts.open(&candidate_path) {
+            Ok(f) => {
+                backup_id = candidate_id;
+                dst_path = candidate_path;
+                dst_file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                ts = ts.saturating_add(1);
+            }
+            Err(e) => {
+                return Err(VaultError::BackupError(format!(
+                    "Failed to create backup file: {}",
+                    e
+                )));
+            }
+        }
+    }
+
+    let mut dst = dst_file.ok_or_else(|| {
+        VaultError::BackupError("Failed to allocate unique store backup filename".to_string())
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(&dst_path, std::fs::Permissions::from_mode(0o600))
+        {
+            let _ = std::fs::remove_file(&dst_path);
+            return Err(VaultError::BackupError(format!(
+                "Failed to enforce 0600 permissions on backup file: {}",
+                e
+            )));
+        }
+    }
+
+    let mut src = std::fs::File::open(&store_path)
+        .map_err(|e| VaultError::BackupError(format!("Failed to open store.bin: {}", e)))?;
+
+    if let Err(e) = io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all()) {
+        drop(dst);
+        let _ = std::fs::remove_file(&dst_path);
+        return Err(VaultError::BackupError(format!(
+            "Failed to copy store.bin to backup: {}",
+            e
+        )));
+    }
+
+    Ok(backup_id)
+}
+
+/// Deletes pre-vault store backups inside `app_data_dir` that are older than 7 days.
+pub fn cleanup_expired_store_backups_in(app_data_dir: &Path) -> Result<usize, VaultError> {
+    cleanup_expired_store_backups_with_retention(
+        app_data_dir,
+        Duration::from_secs(STORE_BACKUP_RETENTION_SECS),
+    )
+}
+
+pub fn cleanup_expired_store_backups_with_retention(
+    app_data_dir: &Path,
+    retention: Duration,
+) -> Result<usize, VaultError> {
+    let entries = match std::fs::read_dir(app_data_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => {
+            return Err(VaultError::BackupError(format!(
+                "Failed to read app data directory: {}",
+                e
+            )));
+        }
+    };
+
+    let now = SystemTime::now();
+    let mut deleted = 0usize;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if validate_store_backup_id(name).is_err() {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if let Ok(age) = now.duration_since(modified) {
+            if age > retention && std::fs::remove_file(&path).is_ok() {
+                deleted += 1;
+            }
+        }
+    }
+
+    Ok(deleted)
+}
+
+/// Deletes a store backup file inside `app_data_dir` after strictly validating `id`
+/// against the exact `store.bin.pre-vault-<unix timestamp>.bak` filename pattern.
+pub fn delete_store_backup_in(app_data_dir: &Path, id: &str) -> Result<(), VaultError> {
+    let valid_id = validate_store_backup_id(id)?;
+    let target = app_data_dir.join(valid_id);
+    if target.parent() != Some(app_data_dir) {
+        return Err(VaultError::InvalidInput(
+            "Backup ID escapes app data directory".to_string(),
+        ));
+    }
+
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(VaultError::BackupError(
+                    "Backup target is not a regular file".to_string(),
+                ));
+            }
+            std::fs::remove_file(&target).map_err(|e| {
+                VaultError::BackupError(format!("Failed to delete backup file: {}", e))
+            })
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(VaultError::BackupError(format!(
+            "Failed to inspect backup file: {}",
+            e
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -579,5 +933,195 @@ mod tests {
         provider
             .delete_entry()
             .expect("delete_entry should remove the created keyring entry");
+    }
+
+    #[test]
+    fn test_vault_status_available_and_unavailable() {
+        let mock = MockKeyProvider::new();
+        let ok_status = check_vault_status(&mock);
+        assert!(ok_status.available);
+        assert!(!ok_status.message.is_empty());
+
+        let failing = FailingKeyProvider::new(
+            "Failed to access OS keyring (test error). On Linux, ensure a Secret Service daemon (such as gnome-keyring) is running and unlocked.",
+        );
+        let fail_status = check_vault_status(&failing);
+        assert!(!fail_status.available);
+        assert!(fail_status.message.contains("Secret Service"));
+    }
+
+    #[test]
+    fn test_resolve_password_cases() {
+        let key = MockKeyProvider::new().key().unwrap();
+        let ctx = "host:srv-1:password";
+        let secret = "my-ssh-secret-!@#";
+        let blob = encrypt(&key, ctx, secret.as_bytes()).unwrap();
+
+        // 1. Blob only -> decrypted Zeroizing<String>
+        let resolved_blob = resolve_password(None, Some(&blob), Some(ctx), &key).unwrap();
+        assert_eq!(resolved_blob.as_str(), secret);
+
+        // 2. Plaintext only -> Zeroizing<String>
+        let resolved_plain = resolve_password(Some(secret.to_string()), None, None, &key).unwrap();
+        assert_eq!(resolved_plain.as_str(), secret);
+
+        // 3. Both plaintext and blob -> error
+        let err_both =
+            resolve_password(Some(secret.to_string()), Some(&blob), Some(ctx), &key).unwrap_err();
+        assert!(matches!(err_both, VaultError::InvalidInput(_)));
+
+        // 4. Neither plaintext nor blob -> error
+        let err_neither = resolve_password(None, None, None, &key).unwrap_err();
+        assert!(matches!(err_neither, VaultError::InvalidInput(_)));
+
+        // 5. Wrong context -> decryption error (and does not contain plaintext)
+        let err_wrong_ctx =
+            resolve_password(None, Some(&blob), Some("host:srv-2:password"), &key).unwrap_err();
+        assert!(matches!(err_wrong_ctx, VaultError::DecryptionFailed(_)));
+        assert!(!err_wrong_ctx.to_string().contains(secret));
+
+        // 6. Blob without context -> error
+        let err_missing_ctx = resolve_password(None, Some(&blob), None, &key).unwrap_err();
+        assert!(matches!(err_missing_ctx, VaultError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn test_vault_migrate_legacy_engine() {
+        let provider = MockKeyProvider::new();
+        let v2_key = provider.key().unwrap();
+
+        // Known-answer legacy v1 vector from utils/security.ts / Node WebCrypto
+        let legacy_key_b64 = "ja+HvtEpPrgeFDrU+o6D6zWdjKJxExea0zXlhyrDSDg=";
+        let legacy_blob = "DMGf0r8tdWRrzCi3:Wd0UggjD1DktvDANwRshn72g75Qt5t9jQtRx9LtaSr1AZL621+tj";
+
+        let items = vec![
+            LegacyMigrationItem {
+                context: "host:h1:password".to_string(),
+                blob: legacy_blob.to_string(),
+            },
+            LegacyMigrationItem {
+                context: "host:h2:password".to_string(),
+                blob: "".to_string(),
+            },
+            LegacyMigrationItem {
+                context: "vpn:v1:password".to_string(),
+                blob: "not-a-valid-legacy-blob".to_string(),
+            },
+            LegacyMigrationItem {
+                context: "host:h3:password".to_string(),
+                blob: "DMGf0r8tdWRrzCi3:AAAAAAAAAAAAAAAAAAAAAA==".to_string(),
+            },
+        ];
+
+        let report = migrate_legacy_items(&provider, legacy_key_b64, items.clone()).unwrap();
+
+        assert_eq!(report.migrated.len(), 1);
+        assert_eq!(report.migrated[0].context, "host:h1:password");
+        let decrypted_v2 =
+            decrypt(&v2_key, "host:h1:password", &report.migrated[0].blob_v2).unwrap();
+        assert_eq!(decrypted_v2.as_slice(), b"s3cr3t-ssh-p@ssw0rd-!@#");
+
+        assert_eq!(report.skipped_empty, vec!["host:h2:password".to_string()]);
+
+        assert_eq!(report.failed.len(), 2);
+        assert_eq!(report.failed[0].context, "vpn:v1:password");
+        assert_eq!(report.failed[1].context, "host:h3:password");
+        for failure in &report.failed {
+            assert!(!failure.reason.contains("s3cr3t"));
+            assert!(!failure.reason.contains(legacy_key_b64));
+        }
+
+        // Wrong legacy key (valid 32-byte key, wrong material): empty is still skipped_empty,
+        // valid legacy blob fails decryption and is NEVER treated as empty.
+        let wrong_key_b64 = STANDARD.encode([0x55u8; 32]);
+        let wrong_report = migrate_legacy_items(&provider, &wrong_key_b64, items).unwrap();
+        assert!(wrong_report.migrated.is_empty());
+        assert_eq!(
+            wrong_report.skipped_empty,
+            vec!["host:h2:password".to_string()]
+        );
+        assert_eq!(wrong_report.failed.len(), 3);
+        assert_eq!(wrong_report.failed[0].context, "host:h1:password");
+    }
+
+    #[test]
+    fn test_store_backup_copy_expiry_and_confinement() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_data = dir.path();
+
+        // Create store.bin with sample content
+        let store_path = app_data.join("store.bin");
+        let original_bytes = br#"{"hosts":"encrypted","airlock_master_key":"abc"}"#;
+        std::fs::write(&store_path, original_bytes).unwrap();
+
+        // 1. Copy store.bin -> store.bin.pre-vault-<ts>.bak
+        let backup_id = backup_store_file_in(app_data).unwrap();
+        assert!(validate_store_backup_id(&backup_id).is_ok());
+        let backup_path = app_data.join(&backup_id);
+        assert!(backup_path.exists());
+        assert_eq!(std::fs::read(&backup_path).unwrap(), original_bytes);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&backup_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "Unix backup file must be 0600");
+        }
+
+        // 2. Confinement checks: reject traversal, absolute paths, non-matching names
+        let abs_example = backup_path.to_string_lossy().to_string();
+        for bad_id in [
+            "../x",
+            "../store.bin.pre-vault-123.bak",
+            "..\\store.bin.pre-vault-123.bak",
+            "/etc/passwd",
+            &abs_example,
+            "store.bin",
+            "known_hosts",
+            "store.bin.pre-vault-.bak",
+            "store.bin.pre-vault-12a3.bak",
+        ] {
+            assert!(
+                delete_store_backup_in(app_data, bad_id).is_err(),
+                "must refuse invalid backup id {:?}",
+                bad_id
+            );
+        }
+        assert!(store_path.exists(), "store.bin must remain untouched");
+
+        // 3. Expiry cleanup: fresh backup survives, 8-day-old backup is deleted
+        let expired_id = "store.bin.pre-vault-1000000.bak";
+        let expired_path = app_data.join(expired_id);
+        std::fs::write(&expired_path, b"old backup").unwrap();
+        let eight_days_ago = SystemTime::now()
+            .checked_sub(Duration::from_secs(8 * 24 * 3600))
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&expired_path)
+            .unwrap()
+            .set_modified(eight_days_ago)
+            .unwrap();
+
+        // Also create an unrelated file matching nothing (must NOT be touched)
+        let known_hosts_path = app_data.join("known_hosts");
+        std::fs::write(&known_hosts_path, b"example.com ssh-ed25519 AAAA").unwrap();
+
+        let deleted_count = cleanup_expired_store_backups_in(app_data).unwrap();
+        assert_eq!(deleted_count, 1);
+        assert!(
+            !expired_path.exists(),
+            "expired 8-day backup must be removed"
+        );
+        assert!(backup_path.exists(), "fresh backup must be preserved");
+        assert!(known_hosts_path.exists(), "known_hosts must not be touched");
+
+        // 4. Valid backup ID deletion works
+        delete_store_backup_in(app_data, &backup_id).unwrap();
+        assert!(!backup_path.exists());
     }
 }

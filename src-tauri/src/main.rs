@@ -24,14 +24,45 @@ use vpn::{
 #[tauri::command]
 async fn connect_ssh(
     app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
     id: String,
     host: String,
     port: u16,
     user: String,
     password: Option<String>,
+    password_blob: Option<String>,
+    password_context: Option<String>,
     cols: u32,
     rows: u32,
 ) -> Result<(), String> {
+    if password.is_some() && password_blob.is_some() {
+        let err = vault::resolve_password(
+            password,
+            password_blob.as_deref(),
+            password_context.as_deref(),
+            &[0u8; 32],
+        )
+        .unwrap_err();
+        return Err(err.to_string());
+    }
+
+    let resolved_password = if let Some(blob) = password_blob {
+        let provider = state.vault_key_provider.clone();
+        let key = tokio::task::spawn_blocking(move || provider.key())
+            .await
+            .map_err(|e| format!("Vault task failed: {}", e))?
+            .map_err(|e| e.to_string())?;
+        let pwd = vault::resolve_password(None, Some(&blob), password_context.as_deref(), &key)
+            .map_err(|e| e.to_string())?;
+        Some(pwd)
+    } else if password.is_some() {
+        let pwd =
+            vault::resolve_password(password, None, None, &[0u8; 32]).map_err(|e| e.to_string())?;
+        Some(pwd)
+    } else {
+        None
+    };
+
     let app_clone = app.clone();
     tokio::spawn(async move {
         if let Err(e) = connect_and_stream(
@@ -39,7 +70,7 @@ async fn connect_ssh(
             host,
             port,
             user,
-            password,
+            resolved_password,
             cols,
             rows,
             app_clone,
@@ -163,6 +194,87 @@ async fn clear_external_editor(state: tauri::State<'_, AppState>) -> Result<(), 
     state.editor_store.clear()
 }
 
+#[tauri::command]
+async fn vault_status(state: tauri::State<'_, AppState>) -> Result<vault::VaultStatus, String> {
+    let provider = state.vault_key_provider.clone();
+    match tokio::task::spawn_blocking(move || vault::check_vault_status(&*provider)).await {
+        Ok(status) => Ok(status),
+        Err(e) => Ok(vault::VaultStatus {
+            available: false,
+            message: format!("Failed to check vault status: {}", e),
+        }),
+    }
+}
+
+#[tauri::command]
+async fn vault_encrypt(
+    state: tauri::State<'_, AppState>,
+    context: String,
+    plaintext: String,
+) -> Result<String, String> {
+    let plaintext = zeroize::Zeroizing::new(plaintext);
+    let provider = state.vault_key_provider.clone();
+    tokio::task::spawn_blocking(move || {
+        let key = provider.key().map_err(|e| e.to_string())?;
+        vault::encrypt(&key, &context, plaintext.as_bytes()).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Vault encryption task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn vault_migrate_legacy(
+    state: tauri::State<'_, AppState>,
+    legacy_key_b64: String,
+    items: Vec<vault::LegacyMigrationItem>,
+) -> Result<vault::MigrationReport, String> {
+    let legacy_key_b64 = zeroize::Zeroizing::new(legacy_key_b64);
+    let provider = state.vault_key_provider.clone();
+    tokio::task::spawn_blocking(move || {
+        vault::migrate_legacy_items(&*provider, legacy_key_b64.as_str(), items)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Vault migration task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn backup_store_file(app: tauri::AppHandle) -> Result<String, String> {
+    use tauri::Manager;
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed to resolve app data directory: {}", e))?;
+    tokio::task::spawn_blocking(move || {
+        vault::backup_store_file_in(&app_data_dir).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Store backup task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn delete_store_backup(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    use tauri::Manager;
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed to resolve app data directory: {}", e))?;
+    tokio::task::spawn_blocking(move || {
+        vault::delete_store_backup_in(&app_data_dir, &id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Store backup deletion task failed: {}", e))?
+}
+
+fn cleanup_expired_store_backups(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    if let Ok(app_data_dir) = app.path().app_data_dir() {
+        if let Err(e) = vault::cleanup_expired_store_backups_in(&app_data_dir) {
+            log::warn!("Failed to clean up expired store backups: {}", e);
+        }
+    }
+}
+
 fn main() {
     // SEC-04: Purge orphaned temp edit files from previous crashes or ungraceful exits
     sftp::cleanup_temp_edits();
@@ -172,6 +284,10 @@ fn main() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_store::Builder::default().build())
+        .setup(|app| {
+            cleanup_expired_store_backups(app.handle());
+            Ok(())
+        })
         .manage(AppState::new())
         .manage(VpnState::new())
         .invoke_handler(tauri::generate_handler![
@@ -183,6 +299,12 @@ fn main() {
             respond_host_key,
             get_known_hosts,
             remove_known_host,
+            // Vault & Migration
+            vault_status,
+            vault_encrypt,
+            vault_migrate_legacy,
+            backup_store_file,
+            delete_store_backup,
             // SFTP & Editor
             sftp_list_dir,
             local_list_dir,

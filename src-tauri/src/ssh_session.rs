@@ -33,6 +33,7 @@ pub struct AppState {
     pub active_transfers: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub host_key_prompts: Arc<Mutex<HashMap<u64, PendingPrompt>>>,
     pub editor_store: Arc<dyn crate::sftp::EditorStore>,
+    pub vault_key_provider: Arc<dyn crate::vault::KeyProvider>,
 }
 
 impl AppState {
@@ -42,6 +43,7 @@ impl AppState {
             active_transfers: Arc::new(Mutex::new(HashMap::new())),
             host_key_prompts: Arc::new(Mutex::new(HashMap::new())),
             editor_store: Arc::new(crate::sftp::KeyringEditorStore::new()),
+            vault_key_provider: Arc::new(crate::vault::KeyringKeyProvider::new()),
         }
     }
 
@@ -52,6 +54,18 @@ impl AppState {
             active_transfers: Arc::new(Mutex::new(HashMap::new())),
             host_key_prompts: Arc::new(Mutex::new(HashMap::new())),
             editor_store,
+            vault_key_provider: Arc::new(crate::vault::KeyringKeyProvider::new()),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn with_vault_key_provider(vault_key_provider: Arc<dyn crate::vault::KeyProvider>) -> Self {
+        Self {
+            connections: Arc::new(Mutex::new(HashMap::new())),
+            active_transfers: Arc::new(Mutex::new(HashMap::new())),
+            host_key_prompts: Arc::new(Mutex::new(HashMap::new())),
+            editor_store: Arc::new(crate::sftp::KeyringEditorStore::new()),
+            vault_key_provider,
         }
     }
 }
@@ -199,7 +213,7 @@ pub async fn connect_and_stream(
     host: String,
     port: u16,
     user: String,
-    password: Option<String>,
+    password: Option<zeroize::Zeroizing<String>>,
     cols: u32,
     rows: u32,
     app_handle: tauri::AppHandle,
@@ -243,7 +257,9 @@ pub async fn connect_and_stream(
 
     // Auth
     let auth_res = if let Some(pwd) = password {
-        match session.authenticate_password(&user, pwd).await {
+        let auth_attempt = session.authenticate_password(&user, pwd.as_str()).await;
+        drop(pwd);
+        match auth_attempt {
             Ok(res) => res,
             Err(russh::Error::UnknownKey) => {
                 return Err(friendly_unknown_key_msg(&verifier).into());
@@ -403,5 +419,21 @@ mod tests {
             store.check(host, port, &pk1).unwrap(),
             crate::known_hosts::CheckResult::Unknown
         );
+    }
+
+    #[test]
+    fn test_app_state_vault_key_provider_mock_and_failing() {
+        let mock_state =
+            AppState::with_vault_key_provider(Arc::new(crate::vault::MockKeyProvider::new()));
+        let status_ok = crate::vault::check_vault_status(&*mock_state.vault_key_provider);
+        assert!(status_ok.available);
+
+        let failing_state =
+            AppState::with_vault_key_provider(Arc::new(crate::vault::FailingKeyProvider::new(
+                "Keyring locked. On Linux ensure Secret Service / gnome-keyring is running.",
+            )));
+        let status_fail = crate::vault::check_vault_status(&*failing_state.vault_key_provider);
+        assert!(!status_fail.available);
+        assert!(status_fail.message.contains("Secret Service"));
     }
 }
