@@ -31,36 +31,35 @@ async fn connect_ssh(
     user: String,
     password: Option<String>,
     password_blob: Option<String>,
-    password_context: Option<String>,
     cols: u32,
     rows: u32,
 ) -> Result<(), String> {
-    if password.is_some() && password_blob.is_some() {
-        let err = vault::resolve_password(
-            password,
-            password_blob.as_deref(),
-            password_context.as_deref(),
-            &[0u8; 32],
-        )
-        .unwrap_err();
-        return Err(err.to_string());
-    }
-
-    let resolved_password = if let Some(blob) = password_blob {
-        let provider = state.vault_key_provider.clone();
-        let key = tokio::task::spawn_blocking(move || provider.key())
-            .await
-            .map_err(|e| format!("Vault task failed: {}", e))?
-            .map_err(|e| e.to_string())?;
-        let pwd = vault::resolve_password(None, Some(&blob), password_context.as_deref(), &key)
-            .map_err(|e| e.to_string())?;
-        Some(pwd)
-    } else if password.is_some() {
-        let pwd =
-            vault::resolve_password(password, None, None, &[0u8; 32]).map_err(|e| e.to_string())?;
-        Some(pwd)
-    } else {
-        None
+    let resolved_password = match (password, password_blob) {
+        (Some(pwd), Some(_)) => {
+            let _ = zeroize::Zeroizing::new(pwd);
+            return Err(
+                "Cannot provide both plaintext password and encrypted password blob".to_string(),
+            );
+        }
+        (None, None) => {
+            return Err(
+                "Neither plaintext password nor encrypted password blob was provided".to_string(),
+            );
+        }
+        (Some(pwd), None) => zeroize::Zeroizing::new(pwd),
+        (None, Some(blob)) => {
+            let purpose = vault::VaultPurpose::SshPassword {
+                host: host.clone(),
+                port,
+                user: user.clone(),
+            };
+            let provider = state.vault_key_provider.clone();
+            let key = tokio::task::spawn_blocking(move || provider.key())
+                .await
+                .map_err(|e| format!("Vault task failed: {}", e))?
+                .map_err(|e| e.to_string())?;
+            vault::resolve_password(None, Some(&blob), &purpose, &key).map_err(|e| e.to_string())?
+        }
     };
 
     let app_clone = app.clone();
@@ -70,7 +69,7 @@ async fn connect_ssh(
             host,
             port,
             user,
-            resolved_password,
+            Some(resolved_password),
             cols,
             rows,
             app_clone,
@@ -207,19 +206,34 @@ async fn vault_status(state: tauri::State<'_, AppState>) -> Result<vault::VaultS
 }
 
 #[tauri::command]
-async fn vault_encrypt(
+async fn vault_encrypt_secret(
     state: tauri::State<'_, AppState>,
-    context: String,
+    purpose: vault::VaultPurpose,
     plaintext: String,
 ) -> Result<String, String> {
     let plaintext = zeroize::Zeroizing::new(plaintext);
     let provider = state.vault_key_provider.clone();
     tokio::task::spawn_blocking(move || {
         let key = provider.key().map_err(|e| e.to_string())?;
-        vault::encrypt(&key, &context, plaintext.as_bytes()).map_err(|e| e.to_string())
+        vault::encrypt_secret(&key, &purpose, plaintext.as_bytes()).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("Vault encryption task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn vault_verify(
+    state: tauri::State<'_, AppState>,
+    purpose: vault::VaultPurpose,
+    blob: String,
+) -> Result<bool, String> {
+    let provider = state.vault_key_provider.clone();
+    tokio::task::spawn_blocking(move || {
+        let key = provider.key().map_err(|e| e.to_string())?;
+        Ok(vault::verify_secret(&key, &purpose, &blob))
+    })
+    .await
+    .map_err(|e| format!("Vault verification task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -301,7 +315,8 @@ fn main() {
             remove_known_host,
             // Vault & Migration
             vault_status,
-            vault_encrypt,
+            vault_encrypt_secret,
+            vault_verify,
             vault_migrate_legacy,
             backup_store_file,
             delete_store_backup,

@@ -198,6 +198,27 @@ impl KeyProvider for MockKeyProvider {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(tag = "kind")]
+pub enum VaultPurpose {
+    SshPassword {
+        host: String,
+        port: u16,
+        user: String,
+    },
+}
+
+impl VaultPurpose {
+    /// Builds the canonical Rust-owned AAD context string from the secret's purpose.
+    pub fn to_context(&self) -> String {
+        match self {
+            VaultPurpose::SshPassword { host, port, user } => {
+                format!("ssh|{}|{}|{}", host.to_ascii_lowercase(), port, user)
+            }
+        }
+    }
+}
+
 fn build_aad(context: &str) -> Vec<u8> {
     let mut aad = Vec::with_capacity(AAD_PREFIX.len() + context.len());
     aad.extend_from_slice(AAD_PREFIX.as_bytes());
@@ -205,11 +226,41 @@ fn build_aad(context: &str) -> Vec<u8> {
     aad
 }
 
-/// Encrypts `plaintext` with AES-256-GCM using a fresh random 12-byte nonce and
-/// AAD `"airlock-vault-v2|<context>"`.
+/// Encrypts `plaintext` with AES-256-GCM bound to `purpose` using a fresh random
+/// 12-byte nonce and AAD `"airlock-vault-v2|<purpose context>"`.
 ///
 /// Returns `"v2$aes-256-gcm$<base64 nonce>$<base64 ciphertext+tag>"`.
-pub fn encrypt(key: &[u8; 32], context: &str, plaintext: &[u8]) -> Result<String, VaultError> {
+pub fn encrypt_secret(
+    key: &[u8; 32],
+    purpose: &VaultPurpose,
+    plaintext: &[u8],
+) -> Result<String, VaultError> {
+    let context = purpose.to_context();
+    encrypt_with_context(key, &context, plaintext)
+}
+
+/// Decrypts a v2 vault blob bound to `purpose`, verifying the version, algorithm,
+/// 12-byte nonce, authentication tag, and `"airlock-vault-v2|<purpose context>"` AAD.
+pub fn decrypt_secret(
+    key: &[u8; 32],
+    purpose: &VaultPurpose,
+    blob: &str,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let context = purpose.to_context();
+    decrypt_with_context(key, &context, blob)
+}
+
+/// Verifies that `blob` decrypts under `key` and `purpose` without exposing
+/// any plaintext outside Rust.
+pub fn verify_secret(key: &[u8; 32], purpose: &VaultPurpose, blob: &str) -> bool {
+    decrypt_secret(key, purpose, blob).is_ok()
+}
+
+fn encrypt_with_context(
+    key: &[u8; 32],
+    context: &str,
+    plaintext: &[u8],
+) -> Result<String, VaultError> {
     let cipher = Aes256Gcm::new(key.into());
     let mut nonce_bytes = [0u8; NONCE_LEN];
     OsRng.fill_bytes(&mut nonce_bytes);
@@ -235,9 +286,7 @@ pub fn encrypt(key: &[u8; 32], context: &str, plaintext: &[u8]) -> Result<String
     ))
 }
 
-/// Decrypts a v2 vault blob encrypted by [`encrypt`], verifying the version,
-/// algorithm, 12-byte nonce, authentication tag, and `"airlock-vault-v2|<context>"` AAD.
-pub fn decrypt(
+fn decrypt_with_context(
     key: &[u8; 32],
     context: &str,
     blob: &str,
@@ -410,12 +459,12 @@ impl KeyProvider for FailingKeyProvider {
 }
 
 /// Resolves an SSH password from either an explicit plaintext `password` or an
-/// encrypted v2 `blob` + `context`. Rejects passing both or neither, decrypts v2
-/// blobs purely in Rust, and returns the secret wrapped in [`Zeroizing`].
+/// encrypted v2 `blob` bound to `purpose`. Rejects passing both or neither, decrypts
+/// v2 blobs purely in Rust, and returns the secret wrapped in [`Zeroizing`].
 pub fn resolve_password(
     plaintext: Option<String>,
     blob: Option<&str>,
-    context: Option<&str>,
+    purpose: &VaultPurpose,
     key: &[u8; 32],
 ) -> Result<Zeroizing<String>, VaultError> {
     let plaintext = plaintext.map(Zeroizing::new);
@@ -428,12 +477,7 @@ pub fn resolve_password(
         )),
         (Some(pwd), None) => Ok(pwd),
         (None, Some(cipher_blob)) => {
-            let ctx = context.ok_or_else(|| {
-                VaultError::InvalidInput(
-                    "Encrypted password blob requires password_context".to_string(),
-                )
-            })?;
-            let decrypted_bytes = decrypt(key, ctx, cipher_blob)?;
+            let decrypted_bytes = decrypt_secret(key, purpose, cipher_blob)?;
             let utf8 = std::str::from_utf8(&decrypted_bytes).map_err(|_| {
                 VaultError::DecryptionFailed("Decrypted password is not valid UTF-8".to_string())
             })?;
@@ -444,30 +488,31 @@ pub fn resolve_password(
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LegacyMigrationItem {
-    pub context: String,
+    pub purpose: VaultPurpose,
     pub blob: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MigratedItem {
-    pub context: String,
+    pub purpose: VaultPurpose,
     pub blob_v2: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MigrationFailure {
-    pub context: String,
+    pub purpose: VaultPurpose,
     pub reason: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MigrationReport {
     pub migrated: Vec<MigratedItem>,
-    pub skipped_empty: Vec<String>,
+    pub skipped_empty: Vec<VaultPurpose>,
     pub failed: Vec<MigrationFailure>,
 }
 
-/// Re-encrypts legacy v1 blobs under the v2 vault key from `provider`.
+/// Re-encrypts legacy v1 blobs under the v2 vault key from `provider`, binding each
+/// entry to its [`VaultPurpose`].
 ///
 /// Empty blobs (`""`) are recorded under `skipped_empty`. Any non-empty blob that
 /// fails legacy decryption is recorded in `failed` and is never treated as empty.
@@ -496,23 +541,23 @@ pub fn migrate_legacy_items(
 
     for item in items {
         if item.blob.is_empty() {
-            report.skipped_empty.push(item.context);
+            report.skipped_empty.push(item.purpose);
             continue;
         }
 
         match decrypt_legacy_v1(&legacy_key_bytes, &item.blob) {
-            Ok(plaintext) => match encrypt(&v2_key, &item.context, &plaintext) {
+            Ok(plaintext) => match encrypt_secret(&v2_key, &item.purpose, &plaintext) {
                 Ok(blob_v2) => report.migrated.push(MigratedItem {
-                    context: item.context,
+                    purpose: item.purpose,
                     blob_v2,
                 }),
                 Err(e) => report.failed.push(MigrationFailure {
-                    context: item.context,
+                    purpose: item.purpose,
                     reason: e.to_string(),
                 }),
             },
             Err(e) => report.failed.push(MigrationFailure {
-                context: item.context,
+                purpose: item.purpose,
                 reason: e.to_string(),
             }),
         }
@@ -711,25 +756,33 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
+    fn sample_purpose() -> VaultPurpose {
+        VaultPurpose::SshPassword {
+            host: "prod.example.com".to_string(),
+            port: 22,
+            user: "alice".to_string(),
+        }
+    }
+
     #[test]
     fn test_round_trip() {
         let provider = MockKeyProvider::new();
         let key = provider.key().unwrap();
-        let ctx = "host:h1:password";
+        let purpose = sample_purpose();
 
         for payload in [
             b"super-secret-password".as_slice(),
             b"".as_slice(),
             b"\x00\x01\xff\xfeutf8-\xf0\x9f\x94\x92".as_slice(),
         ] {
-            let blob = encrypt(&key, ctx, payload).unwrap();
+            let blob = encrypt_secret(&key, &purpose, payload).unwrap();
             let parts: Vec<&str> = blob.split('$').collect();
             assert_eq!(parts.len(), 4);
             assert_eq!(parts[0], "v2");
             assert_eq!(parts[1], "aes-256-gcm");
             assert_eq!(STANDARD.decode(parts[2]).unwrap().len(), 12);
 
-            let recovered = decrypt(&key, ctx, &blob).unwrap();
+            let recovered = decrypt_secret(&key, &purpose, &blob).unwrap();
             assert_eq!(recovered.as_slice(), payload);
         }
     }
@@ -740,16 +793,17 @@ mod tests {
         let k2 = MockKeyProvider::new().key().unwrap();
         assert_ne!(&*k1, &*k2);
 
-        let blob = encrypt(&k1, "host:h1:password", b"secret").unwrap();
-        let err = decrypt(&k2, "host:h1:password", &blob).unwrap_err();
+        let purpose = sample_purpose();
+        let blob = encrypt_secret(&k1, &purpose, b"secret").unwrap();
+        let err = decrypt_secret(&k2, &purpose, &blob).unwrap_err();
         assert!(matches!(err, VaultError::DecryptionFailed(_)));
     }
 
     #[test]
     fn test_tampered_ciphertext_fails() {
         let key = MockKeyProvider::new().key().unwrap();
-        let ctx = "host:h1:password";
-        let blob = encrypt(&key, ctx, b"my-ssh-password").unwrap();
+        let purpose = sample_purpose();
+        let blob = encrypt_secret(&key, &purpose, b"my-ssh-password").unwrap();
 
         let mut parts: Vec<String> = blob.split('$').map(str::to_string).collect();
         let mut ct_bytes = STANDARD.decode(&parts[3]).unwrap();
@@ -758,7 +812,7 @@ mod tests {
         let tampered_ct = parts.join("$");
 
         assert!(matches!(
-            decrypt(&key, ctx, &tampered_ct),
+            decrypt_secret(&key, &purpose, &tampered_ct),
             Err(VaultError::DecryptionFailed(_))
         ));
 
@@ -770,40 +824,104 @@ mod tests {
         let tampered_nonce = parts_nonce.join("$");
 
         assert!(matches!(
-            decrypt(&key, ctx, &tampered_nonce),
+            decrypt_secret(&key, &purpose, &tampered_nonce),
             Err(VaultError::DecryptionFailed(_))
         ));
     }
 
     #[test]
-    fn test_wrong_context_aad_fails() {
+    fn test_purpose_binding_and_case_insensitivity() {
         let key = MockKeyProvider::new().key().unwrap();
-        let blob = encrypt(&key, "host:host-a:password", b"hunter2").unwrap();
+        let p_upper = VaultPurpose::SshPassword {
+            host: "Prod.Example.COM".to_string(),
+            port: 22,
+            user: "alice".to_string(),
+        };
+        let p_lower = VaultPurpose::SshPassword {
+            host: "prod.example.com".to_string(),
+            port: 22,
+            user: "alice".to_string(),
+        };
+        assert_eq!(p_upper.to_context(), "ssh|prod.example.com|22|alice");
+        assert_eq!(p_lower.to_context(), "ssh|prod.example.com|22|alice");
 
-        // Moving blob to another field or host must fail due to AAD mismatch.
+        let blob = encrypt_secret(&key, &p_upper, b"hunter2").unwrap();
+
+        // Host case-insensitivity: upper-case host blob decrypts for lower-case host
+        assert_eq!(
+            decrypt_secret(&key, &p_lower, &blob).unwrap().as_slice(),
+            b"hunter2"
+        );
+
+        // Moving blob to another host, port, or user must fail AAD check.
+        let wrong_host = VaultPurpose::SshPassword {
+            host: "staging.example.com".to_string(),
+            port: 22,
+            user: "alice".to_string(),
+        };
         assert!(matches!(
-            decrypt(&key, "host:host-b:password", &blob),
+            decrypt_secret(&key, &wrong_host, &blob),
             Err(VaultError::DecryptionFailed(_))
         ));
+
+        let wrong_port = VaultPurpose::SshPassword {
+            host: "prod.example.com".to_string(),
+            port: 2222,
+            user: "alice".to_string(),
+        };
         assert!(matches!(
-            decrypt(&key, "host:host-a:passphrase", &blob),
+            decrypt_secret(&key, &wrong_port, &blob),
             Err(VaultError::DecryptionFailed(_))
         ));
+
+        let wrong_user = VaultPurpose::SshPassword {
+            host: "prod.example.com".to_string(),
+            port: 22,
+            user: "bob".to_string(),
+        };
         assert!(matches!(
-            decrypt(&key, "", &blob),
+            decrypt_secret(&key, &wrong_user, &blob),
             Err(VaultError::DecryptionFailed(_))
         ));
+
+        // Serde tagged format uses "kind": "SshPassword" and rejects raw context objects
+        let json = serde_json::to_string(&p_lower).unwrap();
+        assert!(json.contains("\"kind\":\"SshPassword\""));
+        let raw_ctx_res: Result<VaultPurpose, _> =
+            serde_json::from_str(r#"{"context":"ssh|prod|22|alice"}"#);
+        assert!(raw_ctx_res.is_err());
+    }
+
+    #[test]
+    fn test_vault_verify_true_and_false() {
+        let key = MockKeyProvider::new().key().unwrap();
+        let other_key = MockKeyProvider::new().key().unwrap();
+        let purpose = sample_purpose();
+        let blob = encrypt_secret(&key, &purpose, b"verify-secret").unwrap();
+
+        assert!(verify_secret(&key, &purpose, &blob));
+        assert!(!verify_secret(&other_key, &purpose, &blob));
+        assert!(!verify_secret(
+            &key,
+            &VaultPurpose::SshPassword {
+                host: "other.example.com".to_string(),
+                port: 22,
+                user: "alice".to_string(),
+            },
+            &blob
+        ));
+        assert!(!verify_secret(&key, &purpose, "corrupt-blob"));
     }
 
     #[test]
     fn test_1000_encryptions_distinct_nonces() {
         let key = MockKeyProvider::new().key().unwrap();
-        let ctx = "host:nonce-test:password";
+        let purpose = sample_purpose();
         let mut nonces = HashSet::with_capacity(1000);
         let mut blobs = HashSet::with_capacity(1000);
 
         for _ in 0..1000 {
-            let blob = encrypt(&key, ctx, b"identical-plaintext").unwrap();
+            let blob = encrypt_secret(&key, &purpose, b"identical-plaintext").unwrap();
             let parts: Vec<&str> = blob.split('$').collect();
             assert_eq!(parts.len(), 4);
             nonces.insert(parts[2].to_string());
@@ -817,7 +935,7 @@ mod tests {
     #[test]
     fn test_v2_parse_errors_for_malformed_blobs() {
         let key = MockKeyProvider::new().key().unwrap();
-        let ctx = "host:parse-test:password";
+        let purpose = sample_purpose();
         let valid_nonce = STANDARD.encode([1u8; 12]);
         let valid_ct = STANDARD.encode([2u8; 24]);
 
@@ -844,7 +962,7 @@ mod tests {
         ];
 
         for bad in malformed_cases {
-            let err = decrypt(&key, ctx, bad).unwrap_err();
+            let err = decrypt_secret(&key, &purpose, bad).unwrap_err();
             assert!(
                 matches!(err, VaultError::InvalidBlob(_)),
                 "expected InvalidBlob for {:?}, got {:?}",
@@ -923,10 +1041,14 @@ mod tests {
             "keyring key provider must persist and return the same 32-byte key"
         );
 
-        let ctx = "host:keyring-test:password";
+        let purpose = VaultPurpose::SshPassword {
+            host: "keyring-test.example".to_string(),
+            port: 22,
+            user: "tester".to_string(),
+        };
         let secret = b"keyring-protected-secret";
-        let blob = encrypt(&key1, ctx, secret).unwrap();
-        let decrypted = decrypt(&key2, ctx, &blob).unwrap();
+        let blob = encrypt_secret(&key1, &purpose, secret).unwrap();
+        let decrypted = decrypt_secret(&key2, &purpose, &blob).unwrap();
         assert_eq!(decrypted.as_slice(), secret);
 
         // Clean up the created OS credential entry
@@ -953,36 +1075,41 @@ mod tests {
     #[test]
     fn test_resolve_password_cases() {
         let key = MockKeyProvider::new().key().unwrap();
-        let ctx = "host:srv-1:password";
+        let purpose = VaultPurpose::SshPassword {
+            host: "srv-1.example.com".to_string(),
+            port: 22,
+            user: "deploy".to_string(),
+        };
         let secret = "my-ssh-secret-!@#";
-        let blob = encrypt(&key, ctx, secret.as_bytes()).unwrap();
+        let blob = encrypt_secret(&key, &purpose, secret.as_bytes()).unwrap();
 
         // 1. Blob only -> decrypted Zeroizing<String>
-        let resolved_blob = resolve_password(None, Some(&blob), Some(ctx), &key).unwrap();
+        let resolved_blob = resolve_password(None, Some(&blob), &purpose, &key).unwrap();
         assert_eq!(resolved_blob.as_str(), secret);
 
         // 2. Plaintext only -> Zeroizing<String>
-        let resolved_plain = resolve_password(Some(secret.to_string()), None, None, &key).unwrap();
+        let resolved_plain =
+            resolve_password(Some(secret.to_string()), None, &purpose, &key).unwrap();
         assert_eq!(resolved_plain.as_str(), secret);
 
         // 3. Both plaintext and blob -> error
         let err_both =
-            resolve_password(Some(secret.to_string()), Some(&blob), Some(ctx), &key).unwrap_err();
+            resolve_password(Some(secret.to_string()), Some(&blob), &purpose, &key).unwrap_err();
         assert!(matches!(err_both, VaultError::InvalidInput(_)));
 
         // 4. Neither plaintext nor blob -> error
-        let err_neither = resolve_password(None, None, None, &key).unwrap_err();
+        let err_neither = resolve_password(None, None, &purpose, &key).unwrap_err();
         assert!(matches!(err_neither, VaultError::InvalidInput(_)));
 
-        // 5. Wrong context -> decryption error (and does not contain plaintext)
-        let err_wrong_ctx =
-            resolve_password(None, Some(&blob), Some("host:srv-2:password"), &key).unwrap_err();
+        // 5. Wrong purpose (wrong host/port/user) -> decryption error without leaking plaintext
+        let wrong_purpose = VaultPurpose::SshPassword {
+            host: "srv-2.example.com".to_string(),
+            port: 22,
+            user: "deploy".to_string(),
+        };
+        let err_wrong_ctx = resolve_password(None, Some(&blob), &wrong_purpose, &key).unwrap_err();
         assert!(matches!(err_wrong_ctx, VaultError::DecryptionFailed(_)));
         assert!(!err_wrong_ctx.to_string().contains(secret));
-
-        // 6. Blob without context -> error
-        let err_missing_ctx = resolve_password(None, Some(&blob), None, &key).unwrap_err();
-        assert!(matches!(err_missing_ctx, VaultError::InvalidInput(_)));
     }
 
     #[test]
@@ -994,21 +1121,42 @@ mod tests {
         let legacy_key_b64 = "ja+HvtEpPrgeFDrU+o6D6zWdjKJxExea0zXlhyrDSDg=";
         let legacy_blob = "DMGf0r8tdWRrzCi3:Wd0UggjD1DktvDANwRshn72g75Qt5t9jQtRx9LtaSr1AZL621+tj";
 
+        let p1 = VaultPurpose::SshPassword {
+            host: "H1.Example.COM".to_string(),
+            port: 22,
+            user: "alice".to_string(),
+        };
+        let p2 = VaultPurpose::SshPassword {
+            host: "h2.example.com".to_string(),
+            port: 22,
+            user: "bob".to_string(),
+        };
+        let p3 = VaultPurpose::SshPassword {
+            host: "v1.example.com".to_string(),
+            port: 2222,
+            user: "carol".to_string(),
+        };
+        let p4 = VaultPurpose::SshPassword {
+            host: "h3.example.com".to_string(),
+            port: 22,
+            user: "dave".to_string(),
+        };
+
         let items = vec![
             LegacyMigrationItem {
-                context: "host:h1:password".to_string(),
+                purpose: p1.clone(),
                 blob: legacy_blob.to_string(),
             },
             LegacyMigrationItem {
-                context: "host:h2:password".to_string(),
+                purpose: p2.clone(),
                 blob: "".to_string(),
             },
             LegacyMigrationItem {
-                context: "vpn:v1:password".to_string(),
+                purpose: p3.clone(),
                 blob: "not-a-valid-legacy-blob".to_string(),
             },
             LegacyMigrationItem {
-                context: "host:h3:password".to_string(),
+                purpose: p4.clone(),
                 blob: "DMGf0r8tdWRrzCi3:AAAAAAAAAAAAAAAAAAAAAA==".to_string(),
             },
         ];
@@ -1016,16 +1164,16 @@ mod tests {
         let report = migrate_legacy_items(&provider, legacy_key_b64, items.clone()).unwrap();
 
         assert_eq!(report.migrated.len(), 1);
-        assert_eq!(report.migrated[0].context, "host:h1:password");
-        let decrypted_v2 =
-            decrypt(&v2_key, "host:h1:password", &report.migrated[0].blob_v2).unwrap();
+        assert_eq!(report.migrated[0].purpose, p1);
+        let decrypted_v2 = decrypt_secret(&v2_key, &p1, &report.migrated[0].blob_v2).unwrap();
         assert_eq!(decrypted_v2.as_slice(), b"s3cr3t-ssh-p@ssw0rd-!@#");
+        assert!(verify_secret(&v2_key, &p1, &report.migrated[0].blob_v2));
 
-        assert_eq!(report.skipped_empty, vec!["host:h2:password".to_string()]);
+        assert_eq!(report.skipped_empty, vec![p2.clone()]);
 
         assert_eq!(report.failed.len(), 2);
-        assert_eq!(report.failed[0].context, "vpn:v1:password");
-        assert_eq!(report.failed[1].context, "host:h3:password");
+        assert_eq!(report.failed[0].purpose, p3);
+        assert_eq!(report.failed[1].purpose, p4);
         for failure in &report.failed {
             assert!(!failure.reason.contains("s3cr3t"));
             assert!(!failure.reason.contains(legacy_key_b64));
@@ -1036,12 +1184,9 @@ mod tests {
         let wrong_key_b64 = STANDARD.encode([0x55u8; 32]);
         let wrong_report = migrate_legacy_items(&provider, &wrong_key_b64, items).unwrap();
         assert!(wrong_report.migrated.is_empty());
-        assert_eq!(
-            wrong_report.skipped_empty,
-            vec!["host:h2:password".to_string()]
-        );
+        assert_eq!(wrong_report.skipped_empty, vec![p2]);
         assert_eq!(wrong_report.failed.len(), 3);
-        assert_eq!(wrong_report.failed[0].context, "host:h1:password");
+        assert_eq!(wrong_report.failed[0].purpose, p1);
     }
 
     #[test]
