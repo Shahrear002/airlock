@@ -35,6 +35,7 @@ const isRenameModalOpen = ref(false)
 const isSettingsOpen = ref(false)
 const editingHostId = ref<string | null>(null)
 const editingFolderId = ref<string | null>(null)
+const editingHostOriginal = ref<{ host: string; port: number; username: string; hadPassword: boolean } | null>(null)
 
 const newHost = ref({
     name: '',
@@ -43,6 +44,24 @@ const newHost = ref({
     username: '',
     password: '',
     parentId: null as string | null,
+})
+
+const identityChanged = computed(() => {
+    if (!editingHostId.value || !editingHostOriginal.value) return false
+    return (
+        newHost.value.host !== editingHostOriginal.value.host ||
+        Number(newHost.value.port) !== Number(editingHostOriginal.value.port) ||
+        newHost.value.username !== editingHostOriginal.value.username
+    )
+})
+
+const requiresPasswordReentry = computed(() => {
+    return Boolean(
+        editingHostId.value &&
+        editingHostOriginal.value?.hadPassword &&
+        identityChanged.value &&
+        !newHost.value.password
+    )
 })
 
 const newFolder = ref({ name: '', parentId: null as string | null })
@@ -94,12 +113,14 @@ const vpnStatusDot = computed(() => {
 function resetForms() {
     editingHostId.value = null
     editingFolderId.value = null
+    editingHostOriginal.value = null
     newHost.value = { name: '', host: '', port: 22, username: '', password: '', parentId: null }
     newFolder.value = { name: '', parentId: null }
 }
 
 async function saveHost() {
     if (!newHost.value.name || !newHost.value.host || !newHost.value.username) return
+    if (requiresPasswordReentry.value) return
     if (editingHostId.value) {
         await hostsStore.updateHost(editingHostId.value, {
             name: newHost.value.name,
@@ -141,6 +162,12 @@ function saveRename() {
 
 async function onEditHost(host: any) {
     editingHostId.value = host.id
+    editingHostOriginal.value = {
+        host: host.host || '',
+        port: Number(host.port) || 22,
+        username: host.username || '',
+        hadPassword: Boolean(host.encrypted_password_v2 || host.encrypted_password),
+    }
     newHost.value = {
         name: host.name,
         host: host.host || '',
@@ -173,6 +200,13 @@ function onCreateFolderInFolder(folderId: string) {
 async function connectToHost(hostId: string) {
     const host = hostsStore.hosts.find(h => h.id === hostId)
     if (!host || host.type !== 'host') return
+    if (host.encrypted_password_v2) {
+        const status = await hostsStore.checkVaultStatusLazy()
+        if (status.available) {
+            emit('connect', { ...host, passwordBlob: host.encrypted_password_v2 })
+            return
+        }
+    }
     const decryptedPassword = await hostsStore.getDecryptedPassword(hostId)
     emit('connect', { ...host, password: decryptedPassword })
 }
@@ -301,14 +335,17 @@ async function connectToHost(hostId: string) {
                             <div class="flex flex-col gap-1.5 flex-1">
                                 <Label htmlFor="hf-pass" :class="settingsStore.appTheme === 'glass' ? '!text-[#E9EDF1]/70' : ''">Password</Label>
                                 <Input id="hf-pass" type="password" v-model="newHost.password"
-                                    :placeholder="editingHostId ? 'Leave blank to keep' : 'Password'" :class="settingsStore.appTheme === 'glass' ? '!bg-white/5 !border-white/10 !text-white placeholder:text-white/30 focus-visible:!ring-[#2D8CFF]/40' : ''" />
+                                    :placeholder="requiresPasswordReentry ? 'Re-enter password' : (editingHostId ? 'Leave blank to keep' : 'Password')" :class="settingsStore.appTheme === 'glass' ? '!bg-white/5 !border-white/10 !text-white placeholder:text-white/30 focus-visible:!ring-[#2D8CFF]/40' : ''" />
                             </div>
+                        </div>
+                        <div v-if="requiresPasswordReentry" class="text-xs text-amber-400">
+                            Host, port, or username changed — re-enter the password to save.
                         </div>
                     </div>
 
                     <DialogFooter :class="settingsStore.appTheme === 'glass' ? 'border-none' : ''">
                         <Button variant="outline" @click="isAddModalOpen = false" :class="settingsStore.appTheme === 'glass' ? '!bg-transparent !border-white/10 hover:!bg-white/10 !text-white' : ''">Cancel</Button>
-                        <Button @click="saveHost" :class="settingsStore.appTheme === 'glass' ? 'btn-primary' : ''">{{ editingHostId ? 'Update' : 'Save' }}</Button>
+                        <Button @click="saveHost" :disabled="requiresPasswordReentry" :class="settingsStore.appTheme === 'glass' ? 'btn-primary' : ''">{{ editingHostId ? 'Update' : 'Save' }}</Button>
                     </DialogFooter>
                 </DialogContent>
             </Dialog>

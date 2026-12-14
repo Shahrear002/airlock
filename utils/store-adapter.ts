@@ -45,5 +45,8 @@ export const TauriStoreAdapter = {
         } catch (e) {
             console.error('Failed to remove item from Tauri Store', e);
         }
+    },
+    async flush(): Promise<void> {
+        await store.save();
     }
 };

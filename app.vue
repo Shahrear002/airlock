@@ -5,6 +5,7 @@ import { useTabsStore } from '~/stores/tabs'
 import { useVpnStore } from '~/stores/vpn'
 import { useVpnConfigsStore } from '~/stores/vpn_configs'
 import { useSettingsStore } from '~/stores/settings'
+import { useHostsStore } from '~/stores/hosts'
 import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import HostSidebar from './components/HostSidebar.vue'
@@ -17,6 +18,7 @@ const tabsStore = useTabsStore()
 const vpnStore = useVpnStore()
 const vpnConfigsStore = useVpnConfigsStore()
 const settingsStore = useSettingsStore()
+const hostsStore = useHostsStore()
 
 const appWindow = getCurrentWindow()
 
@@ -80,7 +82,8 @@ const handleConnect = async (connectionDetails: any) => {
             host: connectionDetails.host,
             port: Number(connectionDetails.port),
             user: connectionDetails.username,
-            password: connectionDetails.password || undefined,
+            password: connectionDetails.passwordBlob ? undefined : (connectionDetails.password || undefined),
+            passwordBlob: connectionDetails.passwordBlob || undefined,
             cols: 80,
             rows: 24
         })
@@ -92,6 +95,7 @@ const handleConnect = async (connectionDetails: any) => {
 }
 onMounted(async () => {
     await vpnStore.init()
+    await hostsStore.runStartupVaultMigration()
 })
 </script>
 
@@ -244,6 +248,29 @@ onMounted(async () => {
 
   <!-- Global SSH Host Key Verification Prompt Dialog -->
   <HostKeyPromptDialog />
+
+  <!-- One-time Vault Migration / Vault Unavailable Notice -->
+  <div
+    v-if="hostsStore.vaultNotice"
+    role="status"
+    class="fixed bottom-4 right-4 z-[100] max-w-md rounded-lg border px-4 py-3 text-xs shadow-xl backdrop-blur-md flex items-start gap-3"
+    :class="[
+      hostsStore.vaultNotice.type === 'error'
+        ? 'bg-red-950/90 border-red-500/40 text-red-100'
+        : hostsStore.vaultNotice.type === 'warning'
+          ? 'bg-amber-950/90 border-amber-500/40 text-amber-100'
+          : 'bg-zinc-900/95 border-emerald-500/40 text-zinc-100'
+    ]"
+  >
+    <div class="flex-1 leading-relaxed break-words">
+      {{ hostsStore.vaultNotice.message }}
+    </div>
+    <button
+      @click="hostsStore.dismissVaultNotice()"
+      class="shrink-0 opacity-70 hover:opacity-100 transition-opacity text-sm leading-none"
+      title="Dismiss"
+    >✕</button>
+  </div>
 </template>
 
 
